@@ -18,11 +18,16 @@ const LOGIN_TTL = 900;
 const ACCESS_TTL = 86400;
 const REFRESH_TTL = 30 * 86400;
 const MAX_CLIENTS = 100;
+const MAX_LOGINS = 20;
 const MAX_CODE_SENDS = 3;
 const MAX_CODE_TRIES = 5;
 const CODE_RESEND_GAP = 30;
 const MAX_BODY = 1048576;
 const UPSTREAM_TIMEOUT = 230;
+// Across all sign-ins: at most this many codes sent and wrong codes per 24 h, registrations per hour.
+const DAILY_SENDS = 6;
+const DAILY_WRONG = 10;
+const HOURLY_REGISTRATIONS = 30;
 
 $config = require getenv('MCP_GATEWAY_CONFIG') ?: dirname(__DIR__) . '/mcp_config.php';
 $resource = $config['resource'];
@@ -35,7 +40,7 @@ if (!is_dir($dataDir)) {
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $path = (string) parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
-$op = (string) ($_GET['op'] ?? '');
+$op = str($_GET, 'op');
 
 /** Reads, changes and writes one JSON store under an exclusive lock; returns what $change returns. */
 function store(string $name, callable $change)
@@ -47,13 +52,53 @@ function store(string $name, callable $change)
     $now = time();
     $data = array_filter($data, fn($row) => !isset($row['exp']) || $row['exp'] > $now);
     $result = $change($data);
+    $json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+    if ($json === false) {
+        flock($fh, LOCK_UN);
+        throw new RuntimeException("cannot encode $name");
+    }
     ftruncate($fh, 0);
     rewind($fh);
-    fwrite($fh, json_encode($data, JSON_UNESCAPED_SLASHES));
+    fwrite($fh, $json);
     fflush($fh);
     flock($fh, LOCK_UN);
     fclose($fh);
     return $result;
+}
+
+/** The value as a string, or '' when it's missing or not a string (an array from ?x[]=). */
+function str(array $from, string $key): string
+{
+    return is_string($from[$key] ?? null) ? $from[$key] : '';
+}
+
+/**
+ * Counts one event of $kind in a sliding window; false (and nothing counted) when the limit is reached. Tells the
+ * owner on Telegram once a day when sign-ins are being blocked.
+ */
+function allow(string $kind, int $limit, int $window): bool
+{
+    $blocked = store('limits', function (array &$l) use ($kind, $limit, $window) {
+        $now = time();
+        $l[$kind] = array_values(array_filter($l[$kind] ?? [], fn($t) => $t > $now - $window));
+        if (count($l[$kind]) >= $limit) {
+            $tell = ($l['told'] ?? [0])[0] < $now - 86400;
+            if ($tell) {
+                $l['told'] = [$now];
+            }
+            return $tell ? 'tell' : 'quiet';
+        }
+        $l[$kind][] = $now;
+        return null;
+    });
+    if ($blocked === 'tell') {
+        sendTelegram("Шлюз Claude MCP на bot.abysim.com зупинив підключення: ліміт «{$kind}». Якщо це не ви, хтось підбирає код; "
+            . 'нові підключення відновляться за добу. Наявних підключень це не стосується.');
+    }
+    if ($blocked !== null) {
+        logLine('limit', ['kind' => $kind]);
+    }
+    return $blocked === null;
 }
 
 function logLine(string $event, array $context = []): void
@@ -112,7 +157,8 @@ function page(int $status, string $title, string $body): never
 function input(): array
 {
     if (str_contains($_SERVER['CONTENT_TYPE'] ?? '', 'application/json')) {
-        return json_decode((string) file_get_contents('php://input', false, null, 0, MAX_BODY), true) ?: [];
+        $data = json_decode((string) file_get_contents('php://input', false, null, 0, MAX_BODY), true);
+        return is_array($data) ? $data : [];
     }
     return $_POST;
 }
@@ -162,18 +208,24 @@ if ($op === 'register') {
     }
     $in = input();
     $uris = $in['redirect_uris'] ?? null;
-    if (!is_array($uris) || !$uris || count($uris) > 5 || array_diff($uris, $config['redirect_uris'])) {
-        logLine('register_refused', ['redirect_uris' => is_array($uris) ? array_slice(array_map('strval', $uris), 0, 5) : null]);
+    $strings = is_array($uris) && $uris && count($uris) <= 5 && count(array_filter($uris, 'is_string')) === count($uris);
+    if (!$strings || array_diff($uris, $config['redirect_uris'])) {
+        logLine('register_refused', ['redirect_uris' => $strings ? $uris : null]);
         json(400, ['error' => 'invalid_redirect_uri', 'error_description' => 'only Claude connector callbacks are allowed']);
+    }
+    if (!allow('registrations', HOURLY_REGISTRATIONS, 3600)) {
+        json(429, ['error' => 'too_many_requests'], ['Retry-After: 3600']);
     }
     $id = bin2hex(random_bytes(16));
     $name = mb_substr(is_string($in['client_name'] ?? null) ? $in['client_name'] : 'MCP client', 0, 100);
     $uris = array_values(array_unique($uris));
     store('clients', function (array &$clients) use ($id, $name, $uris) {
         $clients[$id] = ['name' => $name, 'redirect_uris' => $uris, 'created' => time()];
-        if (count($clients) > MAX_CLIENTS) {
-            uasort($clients, fn($a, $b) => $a['created'] <=> $b['created']);
-            $clients = array_slice($clients, -MAX_CLIENTS, null, true);
+        // Over the cap, drop the oldest clients that never got a token.
+        $unused = array_filter($clients, fn($c) => empty($c['used']));
+        uasort($unused, fn($a, $b) => $a['created'] <=> $b['created']);
+        foreach (array_slice(array_keys($unused), 0, max(0, count($clients) - MAX_CLIENTS)) as $old) {
+            unset($clients[$old]);
         }
     });
     logLine('register', ['client_id' => $id, 'client_name' => $name]);
@@ -191,42 +243,45 @@ if ($op === 'register') {
 /* Authorization request: checked, stored, then the owner signs in on a short URL */
 if ($op === 'authorize') {
     $p = $_GET;
-    $client = store('clients', fn(array &$c) => $c[$p['client_id'] ?? ''] ?? null);
-    $redirect = (string) ($p['redirect_uri'] ?? '');
+    $clientId = str($p, 'client_id');
+    $client = store('clients', fn(array &$c) => $c[$clientId] ?? null);
+    $redirect = str($p, 'redirect_uri');
     if (!$client || !in_array($redirect, $client['redirect_uris'], true)) {
         page(400, 'Помилка', '<p>Невідомий клієнт або адреса повернення.</p>');
     }
-    $state = isset($p['state']) ? (string) $p['state'] : null;
+    $state = isset($p['state']) ? str($p, 'state') : null;
     $back = fn(string $error) => redirect($redirect, array_filter(['error' => $error, 'state' => $state], 'is_string'));
-    if (($p['response_type'] ?? '') !== 'code') {
+    if (str($p, 'response_type') !== 'code') {
         $back('unsupported_response_type');
     }
-    if (($p['code_challenge_method'] ?? '') !== 'S256' || !preg_match('/^[A-Za-z0-9_-]{43,128}$/', (string) ($p['code_challenge'] ?? ''))) {
+    if (str($p, 'code_challenge_method') !== 'S256' || !preg_match('/^[A-Za-z0-9_-]{43,128}$/', str($p, 'code_challenge'))) {
         $back('invalid_request');
     }
-    if (isset($p['resource']) && rtrim((string) $p['resource'], '/') !== rtrim($resource, '/')) {
+    if (isset($p['resource']) && rtrim(str($p, 'resource'), '/') !== rtrim($resource, '/')) {
         $back('invalid_target');
     }
     $req = bin2hex(random_bytes(16));
-    store('logins', function (array &$logins) use ($req, $p, $redirect, $state, $client) {
+    store('logins', function (array &$logins) use ($req, $p, $clientId, $redirect, $state, $client) {
         $logins[$req] = [
-            'client_id' => $p['client_id'], 'client_name' => $client['name'], 'redirect_uri' => $redirect, 'state' => $state,
+            'client_id' => $clientId, 'client_name' => $client['name'], 'redirect_uri' => $redirect, 'state' => $state,
             'challenge' => $p['code_challenge'], 'exp' => time() + LOGIN_TTL, 'sends' => 0, 'tries' => 0,
-            'code' => null, 'sent_at' => 0,
+            'code' => null, 'sent_at' => 0, 'ip' => $_SERVER['REMOTE_ADDR'] ?? '', 'at' => time(),
         ];
+        uasort($logins, fn($a, $b) => $a['exp'] <=> $b['exp']);
+        $logins = array_slice($logins, -MAX_LOGINS, null, true);
     });
-    logLine('authorize', ['client_id' => $p['client_id']]);
+    logLine('authorize', ['client_id' => $clientId]);
     redirect($resource, ['op' => 'login', 'req' => $req]);
 }
 
 /* Owner sign-in and consent */
 if ($op === 'login') {
-    $req = (string) ($_GET['req'] ?? $_POST['req'] ?? '');
+    $req = str($_GET, 'req') ?: str($_POST, 'req');
     $login = preg_match('/^[a-f0-9]{32}$/', $req) ? store('logins', fn(array &$l) => $l[$req] ?? null) : null;
     if (!$login) {
         page(400, 'Посилання застаріло', '<p>Почніть підключення в Claude ще раз.</p>');
     }
-    $action = $method === 'POST' ? (string) ($_POST['action'] ?? '') : '';
+    $action = $method === 'POST' ? str($_POST, 'action') : '';
     $self = htmlspecialchars("$resource?op=login");
     $hidden = '<input type="hidden" name="req" value="' . $req . '">';
     $message = '';
@@ -249,18 +304,31 @@ if ($op === 'login') {
                 return null;
             }
             $code = (string) random_int(100000, 999999);
-            $row['code'] = password_hash($code, PASSWORD_DEFAULT);
+            $row['code'] = hash('sha256', "$req:$code");
             $row['sends']++;
             $row['sent_at'] = time();
-            $row['tries'] = 0;
             return $code;
         });
         if ($sent === false) {
             page(400, 'Посилання застаріло', '<p>Почніть підключення в Claude ще раз.</p>');
         }
+        if ($sent !== null && !allow('codes sent', DAILY_SENDS, 86400)) {
+            store('logins', function (array &$l) use ($req) {
+                unset($l[$req]);
+            });
+            page(429, 'Забагато спроб', '<p>Підключення тимчасово зупинено. Спробуйте завтра.</p>');
+        }
         if ($sent === null) {
             $message = '<p>Код уже надіслано. Новий можна попросити за пів хвилини, до трьох разів.</p>';
-        } elseif (!sendTelegram("Код для підключення Claude до Big Cats: $sent\n\nДіє 15 хвилин. Якщо ви нічого не підключаєте, нікому його не давайте.")) {
+        } elseif (
+            !sendTelegram("Код для підключення Claude до Big Cats: $sent\n\nЗапит з адреси {$login['ip']}, "
+                . gmdate('H:i', $login['at']) . " UTC. Вводьте код, лише якщо ви щойно самі натиснули Connect у Claude.")
+        ) {
+            store('logins', function (array &$l) use ($req) {
+                if (isset($l[$req])) {
+                    $l[$req]['code'] = null;
+                }
+            });
             logLine('code_send_failed');
             $message = '<p>Не вдалося надіслати код у Telegram. Спробуйте ще раз.</p>';
         } else {
@@ -269,8 +337,11 @@ if ($op === 'login') {
         $login = store('logins', fn(array &$l) => $l[$req] ?? null);
     }
 
+    if ($action === 'verify' && $login['code'] !== null && !allow('wrong codes', DAILY_WRONG, 86400)) {
+        page(429, 'Забагато спроб', '<p>Підключення тимчасово зупинено. Спробуйте завтра.</p>');
+    }
     if ($action === 'verify') {
-        $code = preg_replace('/\D/', '', (string) ($_POST['code'] ?? ''));
+        $code = preg_replace('/\D/', '', str($_POST, 'code'));
         $ok = store('logins', function (array &$l) use ($req, $code) {
             if (!isset($l[$req])) {
                 return false;
@@ -280,7 +351,7 @@ if ($op === 'login') {
                 return false;
             }
             $row['tries']++;
-            if (!password_verify($code, $row['code'])) {
+            if (!hash_equals($row['code'], hash('sha256', "$req:$code"))) {
                 if ($row['tries'] >= MAX_CODE_TRIES) {
                     unset($l[$req]);
                 }
@@ -290,6 +361,10 @@ if ($op === 'login') {
             return true;
         });
         if ($ok) {
+            // The right code doesn't use up the daily allowance of wrong ones.
+            store('limits', function (array &$l) {
+                array_pop($l['wrong codes']);
+            });
             $authCode = token();
             store('codes', function (array &$c) use ($authCode, $login) {
                 $c[hash('sha256', $authCode)] = [
@@ -311,7 +386,8 @@ if ($op === 'login') {
     $who = htmlspecialchars($login['client_name']);
     if ($login['code'] === null) {
         page(200, 'Підключення Claude', $message . "<p><b>$who</b> просить доступ до інструментів Big Cats.</p>"
-            . '<p>Щоб підтвердити, що це ви, бот надішле код у Telegram.</p>'
+            . '<p>Продовжуйте, лише якщо ви щойно самі натиснули Connect у Claude. Щоб підтвердити, що це ви, '
+            . 'бот надішле код у Telegram.</p>'
             . "<form method=\"post\" action=\"$self\">$hidden<button name=\"action\" value=\"send\">Надіслати код</button>"
             . '<button name="action" value="deny">Відмовити</button></form>');
     }
@@ -328,24 +404,30 @@ if ($op === 'token') {
         json(405, ['error' => 'invalid_request'], ['Allow: POST']);
     }
     $in = input();
-    $clientId = (string) ($in['client_id'] ?? '');
-    $grant = (string) ($in['grant_type'] ?? '');
+    $clientId = str($in, 'client_id');
+    $grant = str($in, 'grant_type');
     if ($grant === 'authorization_code') {
-        $key = hash('sha256', (string) ($in['code'] ?? ''));
+        $key = hash('sha256', str($in, 'code'));
         $code = store('codes', function (array &$c) use ($key) {
             $row = $c[$key] ?? null;
             unset($c[$key]);
             return $row;
         });
         if (
-            !$code || $code['client_id'] !== $clientId || $code['redirect_uri'] !== ($in['redirect_uri'] ?? '')
-            || !hash_equals($code['challenge'], pkce((string) ($in['code_verifier'] ?? '')))
+            !$code || $code['client_id'] !== $clientId || $code['redirect_uri'] !== str($in, 'redirect_uri')
+            || !preg_match('/^[A-Za-z0-9._~-]{43,128}$/', str($in, 'code_verifier'))
+            || !hash_equals($code['challenge'], pkce(str($in, 'code_verifier')))
         ) {
             logLine('token_refused', ['grant' => $grant, 'client_id' => $clientId]);
             json(400, ['error' => 'invalid_grant']);
         }
+        store('clients', function (array &$c) use ($clientId) {
+            if (isset($c[$clientId])) {
+                $c[$clientId]['used'] = true;
+            }
+        });
     } elseif ($grant === 'refresh_token') {
-        $key = hash('sha256', (string) ($in['refresh_token'] ?? ''));
+        $key = hash('sha256', str($in, 'refresh_token'));
         $old = store('tokens', function (array &$t) use ($key) {
             $row = $t["r:$key"] ?? null;
             unset($t["r:$key"]);

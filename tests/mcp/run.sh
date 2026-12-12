@@ -81,6 +81,22 @@ req=$(loc "$auth" | param req)
 curl -s -X POST "$B?op=login" -d "req=$req&action=send" >/dev/null
 for i in 1 2 3 4; do curl -s -X POST "$B?op=login" -d "req=$req&action=verify&code=000000" >/dev/null; done
 check "the fifth wrong code ends the sign-in" "$(curl -s -X POST "$B?op=login" -d "req=$req&action=verify&code=000000" | grep -c 'Забагато спроб')" 1
+# Malformed input: no PHP warnings or 500s.
+check "array client_id is a 400, not a 500" "$(code "$B?op=authorize&client_id[]=x")" 400
+check "a JSON scalar body is refused" "$(code -X POST "$B?op=token" -H 'Content-Type: application/json' -d '"abc"')" 400
+check "array redirect_uris elements are refused" "$(code -X POST "$B?op=register" -H 'Content-Type: application/json' -d '{"redirect_uris":[["x"]]}')" 400
+check "invalid UTF-8 in state doesn't break the store" "$(loc "${auth/st1/%ff}" | grep -c 'op=login')" 1
+check "logins still work after that" "$(loc "$auth" | grep -c 'op=login')" 1
+
+# Daily limit on wrong codes across sign-ins (6 used so far; 10 a day).
+req=$(loc "$auth" | param req)
+curl -s -X POST "$B?op=login" -d "req=$req&action=send" >/dev/null
+for i in 1 2 3 4; do curl -s -X POST "$B?op=login" -d "req=$req&action=verify&code=000000" >/dev/null; done
+req=$(loc "$auth" | param req)
+curl -s -X POST "$B?op=login" -d "req=$req&action=send" >/dev/null
+check "after ten wrong codes in a day, sign-ins are blocked" "$(code -X POST "$B?op=login" -d "req=$req&action=verify&code=1")" 429
+check "the owner was told once" "$(jq -r .text "$TG_LOG" | grep -c 'зупинив підключення')" 1
+check "existing tokens still work" "$(curl -s -X POST $B -H "Authorization: Bearer $(echo "$t2" | jq -r .access_token)" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":10,"method":"ping"}' | jq -r .error.message)" "Big Cats API refused the gateway token"
 check "nothing secret in the log" "$(grep -cE "$at|$verifier|$sent" "$TMP/data/gateway.log")" 0
 check "PHP printed no warnings" "$(grep -ciE 'warning|notice|fatal' "$TMP/g.log")" 0
 

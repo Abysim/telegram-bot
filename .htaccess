@@ -2,6 +2,7 @@
 RewriteEngine On
 RewriteRule ^mcp$ mcp/index.php [L]
 RewriteRule ^\.well-known/(oauth-protected-resource|oauth-authorization-server|openid-configuration)(/mcp)?$ mcp/index.php [L]
-<Files "mcp_config.php">
+RewriteRule ^tests/ - [F]
+<FilesMatch "^mcp_config\.php">
     Require all denied
-</Files>
+</FilesMatch>
