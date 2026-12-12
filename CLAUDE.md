@@ -115,3 +115,11 @@ Schema files: `fishing_structure.sql`, `chatter_structure.sql`.
 - `$this->messageIds[]` collects IDs for batch deletion via `deleteMessages()`
 - `Request::sendChatAction(['action' => ChatAction::TYPING])` for typing indicators during slow operations
 - Config access: `$this->getConfig('key')` or `$this->getConfig()` for full array
+
+## MCP gateway (`mcp/index.php`)
+- Separate from the bot: Claude's custom connector at `https://bot.abysim.com/mcp`. It does the claude.ai OAuth (discovery, dynamic client registration limited to Claude's callbacks, PKCE S256, refresh tokens) and forwards each JSON-RPC call to the Big Cats MCP server on `api.abysim.com/mcp` with that server's bearer token. It exists because the api host's firewall drops claude.ai's OAuth requests.
+- Only the owner can connect: the consent page asks the bot to send a one-time code to `owner_chat_id` on Telegram.
+- Settings: `mcp_config.php` in the repo root (gitignored, template `mcp_config.example.php`). Data (clients, codes, tokens as JSON) and `gateway.log` are in `~/web/bot.abysim.com/private/mcp/`.
+- Routing: the root `.htaccess` sends `/mcp` and `/.well-known/oauth-*` to `mcp/index.php`.
+- Tests: `PHP=p tests/mcp/run.sh` (fake API and Telegram on local ports; needs curl, jq, openssl).
+- Revoke every connection: delete `~/web/bot.abysim.com/private/mcp/tokens.json`. Revoke the gateway itself: change `MCP_API_TOKEN` on the api side.

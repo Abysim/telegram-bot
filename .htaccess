@@ -1,0 +1,7 @@
+# MCP gateway for Claude's connector: /mcp and its OAuth discovery documents (mcp/index.php).
+RewriteEngine On
+RewriteRule ^mcp$ mcp/index.php [L]
+RewriteRule ^\.well-known/(oauth-protected-resource|oauth-authorization-server|openid-configuration)(/mcp)?$ mcp/index.php [L]
+<Files "mcp_config.php">
+    Require all denied
+</Files>
