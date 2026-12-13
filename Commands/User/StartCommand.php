@@ -25,6 +25,7 @@ namespace Longman\TelegramBot\Commands\SystemCommands;
 use Longman\TelegramBot\Commands\SystemCommand;
 use Longman\TelegramBot\Entities\ServerResponse;
 use Longman\TelegramBot\Exception\TelegramException;
+use Longman\TelegramBot\TelegramLog;
 
 class StartCommand extends SystemCommand
 {
@@ -61,8 +62,10 @@ class StartCommand extends SystemCommand
      */
     public function execute(): ServerResponse
     {
-        // If you use deep-linking, get the parameter like this:
-        // $deep_linking_parameter = $this->getMessage()->getText(true);
+        $payload = (string) $this->getMessage()->getText(true);
+        if (str_starts_with($payload, 'mcp_') && ($reply = $this->mcpCode(substr($payload, 4))) !== null) {
+            return $reply;
+        }
 
         $config = $this->getConfig();
         if ($config['text']) {
@@ -72,6 +75,32 @@ class StartCommand extends SystemCommand
         return $this->replyToChat(
             'Привіт!' . PHP_EOL .
             'Набери /help щоб переглянути всі команди!'
+        );
+    }
+
+    /**
+     * The sign-in code for Claude's MCP connector (mcp-gateway/), from the consent page's link. Only for the owner;
+     * null for anyone else, who gets the usual greeting.
+     */
+    private function mcpCode(string $nonce): ?ServerResponse
+    {
+        try {
+            require_once dirname(__DIR__, 2) . '/mcp-gateway/lib.php';
+            if ((string) $this->getMessage()->getChat()->getId() !== (string) \McpGateway\config()['owner_chat_id']) {
+                return null;
+            }
+            $code = \McpGateway\issueCode($nonce);
+        } catch (\Throwable $e) {
+            TelegramLog::error($e);
+            return $this->replyToChat('Не вдалося видати код: шлюз MCP не налаштовано.');
+        }
+        if ($code === null) {
+            return $this->replyToChat('Цей запит закрито або коди для нього закінчились. Почніть підключення в Claude ще раз.');
+        }
+        return $this->replyToChat(
+            "Код для підключення Claude до Big Cats: $code\n\nВведіть його на сторінці, яку ви щойно відкрили з Claude. "
+            . 'Якщо ви нічого не підключаєте, нікому його не давайте.',
+            ['protect_content' => true]
         );
     }
 }
