@@ -31,8 +31,14 @@ try {
      */
     $allowed_updates = Longman\TelegramBot\Entities\Update::getUpdateTypes();
 
-    // Set the webhook
-    $result = $telegram->setWebhook($config['webhook']['url'], ['allowed_updates' => $allowed_updates]);
+    // Set the webhook. Telegram::setWebhook() drops secret_token, and Telegram keeps the old settings for an unchanged
+    // URL, so delete first; updates that arrive in between wait at Telegram.
+    Longman\TelegramBot\Request::deleteWebhook([]);
+    $result = Longman\TelegramBot\Request::setWebhook([
+        'url' => $config['webhook']['url'],
+        'allowed_updates' => $allowed_updates,
+        'secret_token' => hash_hmac('sha256', 'webhook', $config['api_key']),
+    ]);
 
     // To use a self-signed certificate, use this line instead
     // $result = $telegram->setWebhook($config['webhook']['url'], ['certificate' => $config['webhook']['certificate']]);

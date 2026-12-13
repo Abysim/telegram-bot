@@ -24,6 +24,12 @@ require_once __DIR__ . '/vendor/autoload.php';
 /** @var array $config */
 $config = require __DIR__ . '/config.php';
 
+// Only Telegram knows this value (set.php registers it), so nobody else can post fake updates here.
+if (!hash_equals(hash_hmac('sha256', 'webhook', $config['api_key']), (string) ($_SERVER['HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN'] ?? ''))) {
+    http_response_code(403);
+    exit;
+}
+
 try {
     // Create Telegram API object
     $telegram = new Longman\TelegramBot\Telegram($config['api_key'], $config['bot_username']);
