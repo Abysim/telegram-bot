@@ -17,9 +17,12 @@ declare(strict_types=1);
 namespace McpGateway;
 
 require __DIR__ . '/lib.php';
+require __DIR__ . '/servers.php';
 
 const MAX_BODY = 1048576;
 const UPSTREAM_TIMEOUT = 230;
+// For another server's tools/list and instructions, asked beside the API's.
+const SERVER_LIST_TIMEOUT = 10;
 
 set_exception_handler(function (\Throwable $e): void {
     try {
@@ -305,7 +308,7 @@ if ($op !== '' || $path !== $resourcePath) {
     json(404, ['error' => 'not_found']);
 }
 
-/* MCP endpoint: check the access token, then forward the call to the API */
+/* MCP endpoint: check the access token, then forward the call to the API, or to the server it is for (servers.php) */
 $auth = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
 $bearer = preg_match('/^Bearer\s+(\S+)$/i', $auth, $m) ? $m[1] : null;
 $session = $bearer === null ? null : store('tokens', fn(array &$t) => $t['a:' . hash('sha256', $bearer)] ?? null);
@@ -325,62 +328,229 @@ $body = (string) file_get_contents('php://input', false, null, 0, MAX_BODY + 1);
 if (strlen($body) > MAX_BODY) {
     json(413, ['jsonrpc' => '2.0', 'id' => null, 'error' => ['code' => -32600, 'message' => 'Request too large']]);
 }
-$headers = ['Authorization: Bearer ' . $config['upstream_token'], 'Expect:'];
-foreach (
-    ['CONTENT_TYPE' => 'Content-Type', 'HTTP_ACCEPT' => 'Accept', 'HTTP_MCP_PROTOCOL_VERSION' => 'MCP-Protocol-Version',
-    'HTTP_MCP_SESSION_ID' => 'Mcp-Session-Id', 'HTTP_LAST_EVENT_ID' => 'Last-Event-ID'] as $key => $name
-) {
-    if (isset($_SERVER[$key]) && $_SERVER[$key] !== '') {
-        $headers[] = "$name: " . $_SERVER[$key];
+
+/**
+ * Posts JSON-RPC bodies to servers at once, each with its own token and timeout: per job [status, body, content-type,
+ * session id, curl error]. A job is [server, body, send the session headers, timeout in seconds].
+ */
+function postAll(array $jobs): array
+{
+    $multi = curl_multi_init();
+    $handles = $replies = [];
+    foreach ($jobs as $key => [$server, $body, $session, $timeout]) {
+        $headers = ['Authorization: Bearer ' . $server['upstream_token'], 'Expect:', 'Content-Type: application/json'];
+        $accept = $_SERVER['HTTP_ACCEPT'] ?? '';
+        $headers[] = 'Accept: ' . ($accept !== '' ? $accept : 'application/json, text/event-stream');
+        $pass = ['HTTP_MCP_PROTOCOL_VERSION' => 'MCP-Protocol-Version'];
+        if ($session) {
+            // Session ids are the API's: another server never issued them.
+            $pass += ['HTTP_MCP_SESSION_ID' => 'Mcp-Session-Id', 'HTTP_LAST_EVENT_ID' => 'Last-Event-ID'];
+        }
+        foreach ($pass as $var => $name) {
+            if (isset($_SERVER[$var]) && $_SERVER[$var] !== '') {
+                $headers[] = "$name: " . $_SERVER[$var];
+            }
+        }
+        $replies[$key] = [];
+        $ch = curl_init($server['upstream']);
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => $body,
+            CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_USERAGENT => 'bigcats-mcp-gateway',
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => min(15, $timeout),
+            CURLOPT_TIMEOUT => $timeout,
+            CURLOPT_HEADERFUNCTION => function ($ch, string $line) use (&$replies, $key) {
+                if (preg_match('/^(content-type|mcp-session-id):\s*(.+?)\s*$/i', $line, $h)) {
+                    $replies[$key][strtolower($h[1])] = $h[2];
+                }
+                return strlen($line);
+            },
+        ]);
+        curl_multi_add_handle($multi, $ch);
+        $handles[$key] = $ch;
+    }
+    do {
+        $state = curl_multi_exec($multi, $running);
+        if ($running) {
+            curl_multi_select($multi, 1.0);
+        }
+    } while ($running && $state === CURLM_OK);
+    $out = [];
+    foreach ($handles as $key => $ch) {
+        $body = curl_multi_getcontent($ch);
+        $error = curl_error($ch);
+        $status = $error === '' && is_string($body) ? (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE) : 0;
+        $out[$key] = [$status, $status === 0 ? '' : (string) $body, $replies[$key]['content-type'] ?? '', $replies[$key]['mcp-session-id'] ?? null,
+            $status === 0 && $error === '' ? 'no response' : $error];
+        curl_multi_remove_handle($multi, $ch);
+        curl_close($ch);
+    }
+    curl_multi_close($multi);
+    return $out;
+}
+
+/** The body of a request the gateway makes itself. */
+function request(string $method, array $params): string
+{
+    return json_encode(['jsonrpc' => '2.0', 'id' => 'gw', 'method' => $method, 'params' => $params ?: new \stdClass()], JSON_UNESCAPED_SLASHES);
+}
+
+/** A reply's JSON-RPC result, or null (logged) when the request failed. */
+function resultOf(array $reply, array $server, string $method): ?array
+{
+    [$status, $body, $type, , $error] = $reply;
+    $message = $status === 200 ? rpcMessage($body, $type) : null;
+    if (!is_array($message['result'] ?? null)) {
+        logLine('upstream_error', ['to' => $server['name'], 'method' => $method, 'status' => $status, 'error' => mb_substr($error, 0, 200)]);
+        return null;
+    }
+    return $message['result'];
+}
+
+/**
+ * Every server's whole tools/list, the servers asked at once: name => tools, or null for a server whose list failed
+ * on any page (a partial list would hide tools without saying so).
+ */
+function allTools(array $servers): array
+{
+    $lists = $cursors = [];
+    foreach ($servers as $key => $server) {
+        $lists[$key] = [];
+        $cursors[$key] = null;
+    }
+    $pending = array_keys($servers);
+    for ($page = 0; $pending && $page < 20; $page++) {
+        $jobs = [];
+        foreach ($pending as $key) {
+            $jobs[$key] = [$servers[$key], request('tools/list', $cursors[$key] === null ? [] : ['cursor' => $cursors[$key]]), false, timeoutFor($key)];
+        }
+        $next = [];
+        foreach (postAll($jobs) as $key => $reply) {
+            $result = resultOf($reply, $servers[$key], 'tools/list');
+            if ($result === null) {
+                $lists[$key] = null;
+                continue;
+            }
+            array_push($lists[$key], ...(is_array($result['tools'] ?? null) ? $result['tools'] : []));
+            $cursor = is_string($result['nextCursor'] ?? null) && $result['nextCursor'] !== '' ? $result['nextCursor'] : null;
+            if ($cursor !== null) {
+                $cursors[$key] = $cursor;
+                $next[] = $key;
+            }
+        }
+        $pending = $next;
+    }
+    return $lists;
+}
+
+/** The API may run long tools (a deploy's status fetches from GitHub); another server's list or instructions may not hold the API's up. */
+function timeoutFor(string $key): int
+{
+    return $key === MAIN ? UPSTREAM_TIMEOUT : SERVER_LIST_TIMEOUT;
+}
+
+$servers = [MAIN => ['name' => MAIN, 'prefix' => '', 'upstream' => $config['upstream'], 'upstream_token' => $config['upstream_token'], 'title' => 'Big Cats API']];
+$extra = extraServers($config, fn(string $problem) => logLine('config_error', ['problem' => $problem]));
+$servers += $extra;
+$rpc = json_decode($body, true);
+if (is_array($rpc) && $rpc !== [] && array_is_list($rpc)) {
+    // MCP has no batches since 2025-06-18, and a batch would get past the routing below (the project rule).
+    logLine('call', ['cid' => $session['cid'], 'rpc' => 'batch', 'status' => 400]);
+    json(400, ['jsonrpc' => '2.0', 'id' => null, 'error' => ['code' => -32600, 'message' => 'Batch requests are not supported']]);
+}
+// A single request (not a notification): the methods the gateway joins or routes.
+$single = is_array($rpc) && $rpc !== [] && !array_is_list($rpc) && array_key_exists('id', $rpc);
+$rpcMethod = $single ? str($rpc, 'method') : '';
+$rpcId = is_array($rpc) && array_key_exists('id', $rpc) ? $rpc['id'] : null;
+$params = $single && is_array($rpc['params'] ?? null) ? $rpc['params'] : [];
+set_time_limit(UPSTREAM_TIMEOUT + SERVER_LIST_TIMEOUT + 20);
+$started = microtime(true);
+$target = MAIN;
+// The names a tool call must say the project for: the tools both the API and another server have, as the last
+// tools/list found them.
+$sharedFile = $config['data_dir'] . '/shared-tools.json';
+
+$done = function (int $status, string $to, string $note = '') use ($rpc, $session, $started): void {
+    // One log line per call: which connection, which methods and tools, which server and its status.
+    $calls = is_array($rpc) ? (array_is_list($rpc) ? $rpc : [$rpc]) : [];
+    $names = array_map(fn($c) => is_array($c) ? trim(str($c, 'method') . ' ' . (is_array($c['params'] ?? null) ? str($c['params'], 'name') : '')) : '?', array_slice($calls, 0, 10));
+    logLine('call', array_filter([
+        'cid' => $session['cid'], 'rpc' => mb_substr(implode(', ', $names), 0, 300), 'to' => $to, 'status' => $status,
+        'ms' => (int) ((microtime(true) - $started) * 1000), 'note' => $note,
+    ], fn($v) => $v !== ''));
+};
+
+if ($extra && $rpcMethod === 'tools/list' && !isset($params['cursor'])) {
+    $lists = allTools($servers);
+    if ($lists[MAIN] === null) {
+        $done(502, MAIN);
+        json(502, ['jsonrpc' => '2.0', 'id' => $rpcId, 'error' => ['code' => -32603, 'message' => 'Big Cats API unreachable, refused the gateway token or gave an incomplete tool list']]);
+    }
+    // A server that is down leaves its tools out; the API's still work.
+    $up = array_filter($lists, fn($l) => $l !== null);
+    $tools = mergeTools($up, $extra);
+    $shared = array_values(array_map(fn($t) => $t['name'], array_filter($tools, fn($t) => isset($t['inputSchema']['properties']['project']))));
+    if ($shared !== [] || count($up) === count($lists)) {
+        // Kept while a server is down, so a call still has to name the project.
+        file_put_contents($sharedFile, json_encode($shared), LOCK_EX);
+    }
+    $done(200, implode('+', array_keys($up)));
+    json(200, ['jsonrpc' => '2.0', 'id' => $rpcId, 'result' => ['tools' => $tools]]);
+}
+
+if ($extra && $rpcMethod === 'tools/call') {
+    $shared = json_decode((string) @file_get_contents($sharedFile), true);
+    $routed = route($params, $extra, is_array($shared) ? $shared : []);
+    if (is_string($routed)) {
+        $done(200, MAIN, $routed);
+        json(200, ['jsonrpc' => '2.0', 'id' => $rpcId, 'error' => ['code' => -32602, 'message' => $routed]]);
+    }
+    [$target, $params] = $routed;
+    $rpc['params'] = $params;
+    $body = json_encode($rpc, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+}
+
+$jobs = [MAIN => [$servers[$target], $body, $target === MAIN, UPSTREAM_TIMEOUT]];
+if ($extra && $rpcMethod === 'initialize') {
+    // The other servers' instructions, asked together with the API, so a slow server costs at most its short timeout.
+    foreach ($extra as $key => $server) {
+        $jobs[$key] = [$server, request('initialize', $params), false, SERVER_LIST_TIMEOUT];
     }
 }
-$replyHeaders = [];
-set_time_limit(UPSTREAM_TIMEOUT + 20);
-$started = microtime(true);
-$ch = curl_init($config['upstream']);
-curl_setopt_array($ch, [
-    CURLOPT_POST => true,
-    CURLOPT_POSTFIELDS => $body,
-    CURLOPT_HTTPHEADER => $headers,
-    CURLOPT_USERAGENT => 'bigcats-mcp-gateway',
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_CONNECTTIMEOUT => 15,
-    CURLOPT_TIMEOUT => UPSTREAM_TIMEOUT,
-    CURLOPT_HEADERFUNCTION => function ($ch, string $line) use (&$replyHeaders) {
-        if (preg_match('/^(content-type|mcp-session-id):\s*(.+?)\s*$/i', $line, $h)) {
-            $replyHeaders[strtolower($h[1])] = $h[2];
+$replies = postAll($jobs);
+[$status, $reply, $type, $sessionId, $error] = $replies[MAIN];
+
+if (count($jobs) > 1 && $status === 200 && is_array($message = rpcMessage($reply, $type)) && is_array($message['result'] ?? null)) {
+    // The other servers' instructions join the API's, so Claude knows their tools too.
+    $text = (string) ($message['result']['instructions'] ?? '');
+    foreach ($extra as $key => $server) {
+        $result = resultOf($replies[$key], $server, 'initialize');
+        if (is_string($result['instructions'] ?? null) && $result['instructions'] !== '') {
+            $text .= "\n\n--- project $key ({$server['title']}): tools named {$server['prefix']}*, and project: $key on the tools both have (project is required there) ---\n" . $result['instructions'];
         }
-        return strlen($line);
-    },
-]);
-$reply = curl_exec($ch);
-$status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-$error = curl_error($ch);
-curl_close($ch);
+    }
+    $message['result']['instructions'] = $text;
+    $reply = json_encode($message, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    $type = 'application/json';
+}
 
-// One log line per call: which connection, which methods and tools, the API's status.
-$rpc = json_decode($body, true);
-$calls = is_array($rpc) ? (array_is_list($rpc) ? $rpc : [$rpc]) : [];
-$names = array_map(fn($c) => is_array($c) ? trim(str($c, 'method') . ' ' . (is_array($c['params'] ?? null) ? str($c['params'], 'name') : '')) : '?', array_slice($calls, 0, 10));
-logLine('call', [
-    'cid' => $session['cid'], 'rpc' => mb_substr(implode(', ', $names), 0, 300), 'status' => $status,
-    'ms' => (int) ((microtime(true) - $started) * 1000),
-]);
-
-$rpcId = is_array($rpc) && array_key_exists('id', $rpc) ? $rpc['id'] : null;
-if ($reply === false || $status === 0) {
-    logLine('upstream_error', ['error' => $error]);
-    json(502, ['jsonrpc' => '2.0', 'id' => $rpcId, 'error' => ['code' => -32603, 'message' => 'Big Cats API unreachable']]);
+$done($status, $target);
+$title = $servers[$target]['title'];
+if ($status === 0) {
+    logLine('upstream_error', ['to' => $target, 'error' => $error]);
+    json(502, ['jsonrpc' => '2.0', 'id' => $rpcId, 'error' => ['code' => -32603, 'message' => "$title unreachable"]]);
 }
 if ($status === 401 || $status === 403) {
-    json(502, ['jsonrpc' => '2.0', 'id' => $rpcId, 'error' => ['code' => -32603, 'message' => 'Big Cats API refused the gateway token']]);
+    json(502, ['jsonrpc' => '2.0', 'id' => $rpcId, 'error' => ['code' => -32603, 'message' => "$title refused the gateway token"]]);
 }
 http_response_code($status);
 header('Cache-Control: no-store');
-if (isset($replyHeaders['content-type'])) {
-    header('Content-Type: ' . $replyHeaders['content-type']);
+if ($type !== '') {
+    header('Content-Type: ' . $type);
 }
-if (isset($replyHeaders['mcp-session-id'])) {
-    header('Mcp-Session-Id: ' . $replyHeaders['mcp-session-id']);
+if ($sessionId !== null && $target === MAIN) {
+    header('Mcp-Session-Id: ' . $sessionId);
 }
 echo $reply;
