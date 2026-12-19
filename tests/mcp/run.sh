@@ -6,7 +6,8 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 TMP=$(mktemp -d)
 G=127.0.0.1:18761 U=127.0.0.1:18762 U2=127.0.0.1:18763
 B=http://$G/mcp R=https://claude.ai/api/mcp/auth_callback
-export UPSTREAM_TOKEN=up-secret MCP_GATEWAY_CONFIG=$TMP/config.php
+export UPSTREAM_TOKEN=up-secret MCP_GATEWAY_CONFIG=$TMP/config.php FLAGS=$TMP/flags
+mkdir -p "$FLAGS"
 cat > "$MCP_GATEWAY_CONFIG" <<PHP
 <?php return ['resource' => '$B', 'upstream' => 'http://$U/', 'upstream_token' => 'up-secret',
   'signing_key' => 'test-key', 'bot_username' => 'test_bot', 'owner_chat_id' => '42', 'data_dir' => '$TMP/data',
@@ -86,19 +87,37 @@ check "a shared tool gets project api|site" "$(echo "$list" | jq -c '.result.too
 check "... both descriptions" "$(echo "$list" | jq -r '.result.tools[0].description' | grep -c 'api deploy\|site deploy')" 2
 check "... the site's extra arguments" "$(echo "$list" | jq -r '.result.tools[0].inputSchema.properties | keys | join(",")')" "action,migrate,output,project"
 check "... and both servers' enum values" "$(echo "$list" | jq -c '.result.tools[1].inputSchema.properties.command.enum')" '["news","words","sitemap:generate"]'
-check "... still required where both require it" "$(echo "$list" | jq -c '.result.tools[1].inputSchema.required')" '["command"]'
+check "... project is required, and what both require stays required" "$(echo "$list" | jq -c '.result.tools[1].inputSchema.required')" '["project","command"]'
+check "... also on deploy" "$(echo "$list" | jq -c '.result.tools[0].inputSchema.required')" '["project"]'
 # The site answers as an event stream, which the gateway passes on as it is.
 sse() { sed -n 's/^data: //;/^{/p'; }
 call() { rpc "$at" "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":$1}" | sse | jq -c '.result.content[0].text | fromjson'; }
 check "project site goes to the site without the argument or the session" "$(curl -s -X POST $B -H "Authorization: Bearer $at" -H 'Content-Type: application/json' -H 'Mcp-Session-Id: abc' -d '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"deploy","arguments":{"project":"site","action":"status"}}}' | sse | jq -c '.result.content[0].text | fromjson')" '{"upstream":"site","name":"deploy","arguments":{"action":"status"},"session":null}'
-check "no project goes to the API" "$(call '{"name":"deploy","arguments":{"action":"status"}}' | jq -r .upstream)" api
+check "a shared tool without project is refused" "$(rpc "$at" '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"deploy","arguments":{"action":"status"}}}' | jq -r .error.message)" "deploy needs project (api or site): both projects have it"
+check "... also with no arguments at all" "$(rpc "$at" '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"artisan"}}' | jq -r .error.message)" "artisan needs project (api or site): both projects have it"
+check "an API-only tool needs no project" "$(call '{"name":"news_list","arguments":{}}' | jq -r .upstream)" api
 check "project api goes to the API without the argument" "$(call '{"name":"deploy","arguments":{"project":"api"}}')" '{"upstream":"api","name":"deploy","arguments":[],"session":null}'
 check "a site_ tool goes to the site" "$(call '{"name":"site_admin_list","arguments":{"type":"news"}}' | jq -c '[.upstream,.arguments.type]')" '["site","news"]'
 check "an unknown project is an error" "$(rpc "$at" '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"deploy","arguments":{"project":"x"}}}' | jq -r .error.message)" "project must be api or site"
 check "the routed call is logged with its server" "$(grep '"event":"call"' "$TMP/data/gateway.log" | grep site_admin_list | tail -1 | jq -r .to)" site
 check "initialize adds the site's instructions" "$(rpc "$at" '{"jsonrpc":"2.0","id":14,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' | jq -r .result.instructions | grep -c 'api instructions\|site instructions')" 2
-kill $P3; sleep 0.3
+touch "$FLAGS/site-hang"; t0=$(date +%s)
+check "a hung site still lets the API's tools through" "$(rpc "$at" '{"jsonrpc":"2.0","id":15,"method":"tools/list"}' | jq -c '[.result.tools[].name]')" '["deploy","artisan","news_list"]'
+check "... within the site's short timeout" "$([ $(( $(date +%s) - t0 )) -lt 15 ] && echo yes)" yes
+t0=$(date +%s)
+check "initialize with a hung site still answers" "$(rpc "$at" '{"jsonrpc":"2.0","id":14,"method":"initialize","params":{}}' | jq -r .result.instructions)" "api instructions"
+check "... within the site's short timeout" "$([ $(( $(date +%s) - t0 )) -lt 15 ] && echo yes)" yes
+check "while the site is out, a shared tool still needs project" "$(rpc "$at" '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"deploy"}}' | jq -r .error.message | cut -c1-20)" "deploy needs project"
+kill $P3; sleep 0.3; rm "$FLAGS/site-hang"
 check "with the site down, tools/list still has the API's tools" "$(rpc "$at" '{"jsonrpc":"2.0","id":15,"method":"tools/list"}' | jq -c '[.result.tools[].name]')" '["deploy","artisan","news_list"]'
+touch "$FLAGS/api-fail-p2"
+check "an API list that fails on a later page is an error, not a short list" "$(code -X POST $B -H "Authorization: Bearer $at" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":17,"method":"tools/list"}')" 502
+rm "$FLAGS/api-fail-p2"
+cp "$MCP_GATEWAY_CONFIG" "$TMP/config.bak"
+sed -i "s/'servers' => \[\[/'servers' => [['name' => 'Bad'], 'junk', [/" "$MCP_GATEWAY_CONFIG"
+check "broken servers entries are left out, the API still works" "$(rpc "$at" '{"jsonrpc":"2.0","id":18,"method":"ping"}' | jq -r .result.upstream)" api
+check "... and are logged" "$(grep -c '"event":"config_error"' "$TMP/data/gateway.log")" 2
+mv "$TMP/config.bak" "$MCP_GATEWAY_CONFIG"
 check "and a site call says the site is unreachable" "$(call0=$(rpc "$at" '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"site_admin_list"}}'); echo "$call0" | jq -r .error.message)" "the site unreachable"
 UPSTREAM_TOKEN=site-secret UPSTREAM_NAME=site $PHP -S $U2 "$DIR/fake-upstream.php" >/dev/null 2>&1 & P4=$!
 sleep 0.5

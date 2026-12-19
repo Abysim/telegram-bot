@@ -8,6 +8,11 @@ if (($_SERVER['HTTP_AUTHORIZATION'] ?? '') !== 'Bearer ' . getenv('UPSTREAM_TOKE
     return true;
 }
 $name = getenv('UPSTREAM_NAME') ?: 'api';
+// Switches a test flips by creating files: $FLAGS/<name>-hang (no answer for 30 s), $FLAGS/<name>-fail-p2.
+$flag = fn(string $f) => getenv('FLAGS') && is_file(getenv('FLAGS') . "/$name-$f");
+if ($flag('hang')) {
+    sleep(30);
+}
 $rpc = json_decode(file_get_contents('php://input'), true);
 $method = $rpc['method'] ?? null;
 $params = $rpc['params'] ?? [];
@@ -25,6 +30,11 @@ $tools = $name === 'api'
         $tool('site_admin_list', ['type' => ['type' => 'string']]),
         $tool('stray', []),
     ];
+if ($method === 'tools/list' && ($params['cursor'] ?? null) === 'p2' && $flag('fail-p2')) {
+    http_response_code(500);
+    echo '{"error":"boom"}';
+    return true;
+}
 if ($method === 'tools/list') {
     // The API pages its list, to show the gateway reads every page.
     $page = $name === 'api' && ($params['cursor'] ?? null) !== 'p2' ? array_slice($tools, 0, 2) : ($name === 'api' ? array_slice($tools, 2) : $tools);

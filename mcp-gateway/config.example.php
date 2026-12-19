@@ -11,7 +11,8 @@ return [
 
     // More MCP servers behind the same connector (mcp-gateway/servers.php): their tools join the API's in tools/list.
     // A server's own tools are named with its prefix; a tool both have (deploy, logs, artisan) is listed once with a
-    // `project` argument (api or the server's name), which the gateway routes by and removes.
+    // required `project` argument (api or the server's name), which the gateway routes by and removes. A broken entry
+    // is left out and logged in gateway.log.
     'servers' => [
         [
             'name' => 'site',

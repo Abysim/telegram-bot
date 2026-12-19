@@ -6,26 +6,35 @@
  *
  * - A tool only one server has keeps its name. A server's own tools are named with its prefix (the site's site_*),
  *   so a call by name finds it.
- * - A tool both the API and a server have (deploy, logs, artisan) is listed once, with an extra `project` argument
- *   (api, the default, or the server's name). The gateway sends the call where `project` says and drops the argument.
+ * - A tool both the API and a server have (deploy, logs, artisan) is listed once, with a required `project` argument
+ *   (api or the server's name), so a forgotten argument can't deploy the wrong project. The gateway sends the call
+ *   where `project` says and drops the argument.
  */
 
 declare(strict_types=1);
 
 namespace McpGateway;
 
-/** The servers besides the API, as [name => [prefix, upstream, upstream_token, title]]. */
-function extraServers(array $config): array
+/**
+ * The servers besides the API, as [name => [prefix, upstream, upstream_token, title]]. A broken entry is left out
+ * and reported to $problem, so a typo in one server's settings can't stop the API's tools.
+ */
+function extraServers(array $config, callable $problem): array
 {
     $servers = [];
-    foreach ($config['servers'] ?? [] as $i => $server) {
-        foreach (['name', 'prefix', 'upstream', 'upstream_token'] as $key) {
-            if (empty($server[$key]) || !is_string($server[$key])) {
-                throw new \RuntimeException("mcp_config.php: servers[$i].$key is not set");
-            }
+    foreach (is_array($config['servers'] ?? null) ? $config['servers'] : [] as $i => $server) {
+        $missing = array_filter(['name', 'prefix', 'upstream', 'upstream_token'], fn($k) => !is_array($server) || empty($server[$k]) || !is_string($server[$k]));
+        if ($missing) {
+            $problem("mcp_config.php: servers[$i] left out: " . implode(', ', $missing) . ' not set');
+            continue;
         }
         if (!preg_match('/^[a-z][a-z0-9]*$/D', $server['name']) || $server['name'] === MAIN || isset($servers[$server['name']])) {
-            throw new \RuntimeException("mcp_config.php: servers[$i].name must be a distinct lowercase word other than " . MAIN);
+            $problem("mcp_config.php: servers[$i] left out: name must be a distinct lowercase word other than " . MAIN);
+            continue;
+        }
+        if (!preg_match('/^[a-z0-9]+_$/D', $server['prefix'])) {
+            $problem("mcp_config.php: servers[$i] left out: prefix must be lowercase letters or digits and end with _");
+            continue;
         }
         $servers[$server['name']] = $server + ['title' => $server['name']];
     }
@@ -35,22 +44,27 @@ function extraServers(array $config): array
 const MAIN = 'api';
 
 /**
- * Where a tools/call goes: [server name, its params]. `project` picks a server and is removed; otherwise a name with
- * a server's prefix goes to that server; anything else to the API. An unknown project is an error (null).
+ * Where a tools/call goes: [server name, its params], or an error message. `project` picks a server and is removed;
+ * a shared tool (in $shared, the names tools/list joined) must have it. Otherwise a name with a server's prefix goes
+ * to that server, and anything else to the API.
  */
-function route(array $params, array $servers): ?array
+function route(array $params, array $servers, array $shared): array|string
 {
+    $name = is_string($params['name'] ?? null) ? $params['name'] : '';
     $args = is_array($params['arguments'] ?? null) ? $params['arguments'] : null;
+    $projects = implode(' or ', [MAIN, ...array_keys($servers)]);
     if ($args !== null && array_key_exists('project', $args)) {
         $project = $args['project'];
         unset($args['project']);
         $params['arguments'] = $args === [] ? new \stdClass() : $args;
-        if ($project === MAIN || $project === null || $project === '') {
+        if ($project === MAIN) {
             return [MAIN, $params];
         }
-        return is_string($project) && isset($servers[$project]) ? [$project, $params] : null;
+        return is_string($project) && isset($servers[$project]) ? [$project, $params] : "project must be $projects";
     }
-    $name = is_string($params['name'] ?? null) ? $params['name'] : '';
+    if (in_array($name, $shared, true)) {
+        return "$name needs project ($projects): both projects have it";
+    }
     foreach ($servers as $key => $server) {
         if (str_starts_with($name, $server['prefix'])) {
             return [$key, $params];
@@ -99,7 +113,7 @@ function joinTool(array $tool, array $others, array $servers): array
     $schema = is_array($tool['inputSchema'] ?? null) ? $tool['inputSchema'] : ['type' => 'object'];
     $props = is_array($schema['properties'] ?? null) ? $schema['properties'] : [];
     $required = is_array($schema['required'] ?? null) ? $schema['required'] : [];
-    $description = 'project ' . MAIN . ' (default): ' . ($tool['description'] ?? '');
+    $description = 'project ' . MAIN . ': ' . ($tool['description'] ?? '');
     foreach ($others as $key => $other) {
         $description .= "\n\nproject $key ({$servers[$key]['title']}): " . ($other['description'] ?? '');
         foreach ($other['inputSchema']['properties'] ?? [] as $prop => $def) {
@@ -119,14 +133,10 @@ function joinTool(array $tool, array $others, array $servers): array
     $props['project'] = [
         'type' => 'string',
         'enum' => [MAIN, ...array_keys($others)],
-        'description' => 'Which project: ' . MAIN . ' (default) or ' . implode(', ', array_map(fn($k) => "$k ({$servers[$k]['title']})", array_keys($others))) . '.',
+        'description' => 'Which project: ' . MAIN . ' (Big Cats API) or ' . implode(', ', array_map(fn($k) => "$k ({$servers[$k]['title']})", array_keys($others))) . '. Required.',
     ];
     $schema['properties'] = $props;
-    if ($required) {
-        $schema['required'] = $required;
-    } else {
-        unset($schema['required']);
-    }
+    $schema['required'] = array_values(array_unique(['project', ...$required]));
     return ['description' => $description, 'inputSchema' => $schema] + $tool;
 }
 
