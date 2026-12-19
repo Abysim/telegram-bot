@@ -455,7 +455,12 @@ $servers = [MAIN => ['name' => MAIN, 'prefix' => '', 'upstream' => $config['upst
 $extra = extraServers($config, fn(string $problem) => logLine('config_error', ['problem' => $problem]));
 $servers += $extra;
 $rpc = json_decode($body, true);
-// A single request (not a batch or a notification): the methods the gateway joins or routes.
+if (is_array($rpc) && $rpc !== [] && array_is_list($rpc)) {
+    // MCP has no batches since 2025-06-18, and a batch would get past the routing below (the project rule).
+    logLine('call', ['cid' => $session['cid'], 'rpc' => 'batch', 'status' => 400]);
+    json(400, ['jsonrpc' => '2.0', 'id' => null, 'error' => ['code' => -32600, 'message' => 'Batch requests are not supported']]);
+}
+// A single request (not a notification): the methods the gateway joins or routes.
 $single = is_array($rpc) && $rpc !== [] && !array_is_list($rpc) && array_key_exists('id', $rpc);
 $rpcMethod = $single ? str($rpc, 'method') : '';
 $rpcId = is_array($rpc) && array_key_exists('id', $rpc) ? $rpc['id'] : null;

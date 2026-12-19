@@ -98,6 +98,7 @@ check "... also with no arguments at all" "$(rpc "$at" '{"jsonrpc":"2.0","id":12
 check "an API-only tool needs no project" "$(call '{"name":"news_list","arguments":{}}' | jq -r .upstream)" api
 check "project api goes to the API without the argument" "$(call '{"name":"deploy","arguments":{"project":"api"}}')" '{"upstream":"api","name":"deploy","arguments":[],"session":null}'
 check "a site_ tool goes to the site" "$(call '{"name":"site_admin_list","arguments":{"type":"news"}}' | jq -c '[.upstream,.arguments.type]')" '["site","news"]'
+check "a batch is refused, so it can't get past the project rule" "$(curl -s -X POST $B -H "Authorization: Bearer $at" -H 'Content-Type: application/json' -d '[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deploy","arguments":{"action":"deploy"}}}]' | jq -r '.error.code|tostring')" -32600
 check "an unknown project is an error" "$(rpc "$at" '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"deploy","arguments":{"project":"x"}}}' | jq -r .error.message)" "project must be api or site"
 check "the routed call is logged with its server" "$(grep '"event":"call"' "$TMP/data/gateway.log" | grep site_admin_list | tail -1 | jq -r .to)" site
 check "initialize adds the site's instructions" "$(rpc "$at" '{"jsonrpc":"2.0","id":14,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' | jq -r .result.instructions | grep -c 'api instructions\|site instructions')" 2
