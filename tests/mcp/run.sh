@@ -5,18 +5,18 @@ PHP=${PHP:-php}
 DIR=$(cd "$(dirname "$0")" && pwd)
 TMP=$(mktemp -d)
 G=127.0.0.1:18761 U=127.0.0.1:18762 U2=127.0.0.1:18763
-B=http://$G/mcp S=http://$G/mcp-site R=https://claude.ai/api/mcp/auth_callback
+B=http://$G/mcp R=https://claude.ai/api/mcp/auth_callback
 export UPSTREAM_TOKEN=up-secret MCP_GATEWAY_CONFIG=$TMP/config.php
 cat > "$MCP_GATEWAY_CONFIG" <<PHP
 <?php return ['resource' => '$B', 'upstream' => 'http://$U/', 'upstream_token' => 'up-secret',
   'signing_key' => 'test-key', 'bot_username' => 'test_bot', 'owner_chat_id' => '42', 'data_dir' => '$TMP/data',
   'redirect_uris' => ['$R', 'https://claude.com/api/mcp/auth_callback'],
-  'servers' => [['resource' => '$S', 'upstream' => 'http://$U2/', 'upstream_token' => 'site-secret', 'title' => 'Big Cats site']]];
+  'servers' => [['name' => 'site', 'prefix' => 'site_', 'title' => 'the site', 'upstream' => 'http://$U2/', 'upstream_token' => 'site-secret']]];
 PHP
 $PHP -d opcache.enable=0 -S $G "$DIR/router.php" >"$TMP/g.log" 2>&1 & P1=$!
 $PHP -S $U "$DIR/fake-upstream.php" >/dev/null 2>&1 & P2=$!
-UPSTREAM_TOKEN=site-secret UPSTREAM_NAME=site $PHP -S $U2 "$DIR/fake-upstream.php" >/dev/null 2>&1 & P3=$!
-trap 'kill $P1 $P2 $P3 2>/dev/null; rm -rf "$TMP"' EXIT
+UPSTREAM_TOKEN=site-secret UPSTREAM_NAME=site SITE_SSE=1 $PHP -S $U2 "$DIR/fake-upstream.php" >/dev/null 2>&1 & P3=$!
+trap 'kill $P1 $P2 $P3 2>/dev/null; [ -n "${P4:-}" ] && kill $P4 2>/dev/null; rm -rf "$TMP"' EXIT
 sleep 1
 fails=0
 check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$3], got [$2]"; fails=$((fails+1)); fi; }
@@ -73,11 +73,35 @@ ac=$(loc -X POST "$B?op=login" -d "req=$req&action=verify&code=$(issue "$(nonce 
 t=$(tok -H 'Content-Type: application/json' -d "{\"grant_type\":\"authorization_code\",\"code\":\"$ac\",\"client_id\":\"$cid\",\"redirect_uri\":\"$R\",\"code_verifier\":\"$verifier\"}")
 at=$(echo "$t" | jq -r .access_token); rt=$(echo "$t" | jq -r .refresh_token)
 check "token exchange (JSON body)" "$(echo "$t" | jq -r .token_type)" Bearer
-out=$(curl -s -D "$TMP/h" -X POST $B -H "Authorization: Bearer $at" -H 'Content-Type: application/json' -H 'MCP-Protocol-Version: 2025-06-18' -H 'Mcp-Session-Id: abc' -d '{"jsonrpc":"2.0","id":7,"method":"tools/list"}')
-check "a call reaches the API with the gateway token" "$(echo "$out" | jq -c '.result')" '{"method":"tools/list","protocol":"2025-06-18","session":"abc","upstream":"api"}'
+out=$(curl -s -D "$TMP/h" -X POST $B -H "Authorization: Bearer $at" -H 'Content-Type: application/json' -H 'MCP-Protocol-Version: 2025-06-18' -H 'Mcp-Session-Id: abc' -d '{"jsonrpc":"2.0","id":7,"method":"resources/list"}')
+check "a call reaches the API with the gateway token" "$(echo "$out" | jq -c '.result')" '{"method":"resources/list","protocol":"2025-06-18","session":"abc","upstream":"api"}'
 check "the session header comes back" "$(grep -ci '^mcp-session-id: sess-1' "$TMP/h")" 1
 rpc "$at" '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"news_read","arguments":{}}}' >/dev/null
 check "each call is logged with its connection and tool" "$(grep '"event":"call"' "$TMP/data/gateway.log" | tail -1 | jq -r '.rpc + " " + (.status|tostring) + " " + (.cid|length|tostring)')" "tools/call news_read 200 8"
+
+# One connector, two servers: the site's tools join the API's.
+list=$(rpc "$at" '{"jsonrpc":"2.0","id":11,"method":"tools/list"}')
+check "tools/list joins both servers, every API page, site tools by prefix only" "$(echo "$list" | jq -c '[.result.tools[].name]')" '["deploy","artisan","news_list","site_admin_list"]'
+check "a shared tool gets project api|site" "$(echo "$list" | jq -c '.result.tools[0].inputSchema.properties.project.enum')" '["api","site"]'
+check "... both descriptions" "$(echo "$list" | jq -r '.result.tools[0].description' | grep -c 'api deploy\|site deploy')" 2
+check "... the site's extra arguments" "$(echo "$list" | jq -r '.result.tools[0].inputSchema.properties | keys | join(",")')" "action,migrate,output,project"
+check "... and both servers' enum values" "$(echo "$list" | jq -c '.result.tools[1].inputSchema.properties.command.enum')" '["news","words","sitemap:generate"]'
+check "... still required where both require it" "$(echo "$list" | jq -c '.result.tools[1].inputSchema.required')" '["command"]'
+# The site answers as an event stream, which the gateway passes on as it is.
+sse() { sed -n 's/^data: //;/^{/p'; }
+call() { rpc "$at" "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":$1}" | sse | jq -c '.result.content[0].text | fromjson'; }
+check "project site goes to the site without the argument or the session" "$(curl -s -X POST $B -H "Authorization: Bearer $at" -H 'Content-Type: application/json' -H 'Mcp-Session-Id: abc' -d '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"deploy","arguments":{"project":"site","action":"status"}}}' | sse | jq -c '.result.content[0].text | fromjson')" '{"upstream":"site","name":"deploy","arguments":{"action":"status"},"session":null}'
+check "no project goes to the API" "$(call '{"name":"deploy","arguments":{"action":"status"}}' | jq -r .upstream)" api
+check "project api goes to the API without the argument" "$(call '{"name":"deploy","arguments":{"project":"api"}}')" '{"upstream":"api","name":"deploy","arguments":[],"session":null}'
+check "a site_ tool goes to the site" "$(call '{"name":"site_admin_list","arguments":{"type":"news"}}' | jq -c '[.upstream,.arguments.type]')" '["site","news"]'
+check "an unknown project is an error" "$(rpc "$at" '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"deploy","arguments":{"project":"x"}}}' | jq -r .error.message)" "project must be api or site"
+check "the routed call is logged with its server" "$(grep '"event":"call"' "$TMP/data/gateway.log" | grep site_admin_list | tail -1 | jq -r .to)" site
+check "initialize adds the site's instructions" "$(rpc "$at" '{"jsonrpc":"2.0","id":14,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' | jq -r .result.instructions | grep -c 'api instructions\|site instructions')" 2
+kill $P3; sleep 0.3
+check "with the site down, tools/list still has the API's tools" "$(rpc "$at" '{"jsonrpc":"2.0","id":15,"method":"tools/list"}' | jq -c '[.result.tools[].name]')" '["deploy","artisan","news_list"]'
+check "and a site call says the site is unreachable" "$(call0=$(rpc "$at" '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"site_admin_list"}}'); echo "$call0" | jq -r .error.message)" "the site unreachable"
+UPSTREAM_TOKEN=site-secret UPSTREAM_NAME=site $PHP -S $U2 "$DIR/fake-upstream.php" >/dev/null 2>&1 & P4=$!
+sleep 0.5
 check "GET on the MCP URL is 405" "$(code -H "Authorization: Bearer $at" $B)" 405
 check "a bad token is 401 invalid_token" "$(curl -s -D - -o /dev/null -X POST $B -H 'Authorization: Bearer nope' | grep -ci 'error="invalid_token"')" 1
 t2=$(tok -d grant_type=refresh_token -d "refresh_token=$rt" --data-urlencode "client_id=$cid")
@@ -87,38 +111,6 @@ key="r:$(printf %s "$rt" | sha256sum | cut -d' ' -f1)"
 jq --arg k "$key" '.[$k].exp = 1' "$TMP/data/tokens.json" > "$TMP/t.json" && mv "$TMP/t.json" "$TMP/data/tokens.json"
 check "after the grace minute the old refresh token is refused" "$(tok -d grant_type=refresh_token -d "refresh_token=$rt" --data-urlencode "client_id=$cid" | jq -r .error)" invalid_grant
 check "the refreshed token works" "$(rpc "$(echo "$t2" | jq -r .access_token)" '{"jsonrpc":"2.0","id":9,"method":"ping"}' | jq -r .result.method)" ping
-
-# The second connector (/mcp-site): its own discovery, client ids, sign-ins and tokens, and its own upstream.
-check "the site connector has its own metadata" "$(curl -s http://$G/.well-known/oauth-protected-resource/mcp-site | jq -r '.resource + " " + .authorization_servers[0]')" "$S $S"
-check "... and is its own issuer" "$(curl -s http://$G/.well-known/oauth-authorization-server/mcp-site | jq -r '.issuer + " " + .token_endpoint')" "$S $S?op=token"
-check "its 401 points to its metadata" "$(curl -s -D - -o /dev/null -X POST $S | grep -ci 'resource_metadata="http://'$G'/.well-known/oauth-protected-resource/mcp-site"')" 1
-check "an unknown connector path is 404" "$(code -X POST http://$G/mcp-nope)" 404
-check "the API's token is refused on the site" "$(code -X POST $S -H "Authorization: Bearer $at" -d '{}')" 401
-sauth="${auth//$(jq -rn --arg r $B '$r|@uri')/$(jq -rn --arg r $S '$r|@uri')}"
-check "the API's client id is refused on the site" "$(code "${sauth/$B?/$S?}")" 400
-scid=$(curl -s -X POST "$S?op=register" -H 'Content-Type: application/json' -d "{\"client_name\":\"Claude\",\"redirect_uris\":[\"$R\"]}" | jq -r .client_id)
-sauth="${sauth/$B?/$S?}"; sauth="${sauth/client_id=$cid/client_id=$scid}"
-check "the site's client id is refused on the API" "$(code "${auth/client_id=$cid/client_id=$scid}")" 400
-check "the site rejects the API as resource" "$(loc "${sauth/resource=$(jq -rn --arg r $S '$r|@uri')/resource=$(jq -rn --arg r $B '$r|@uri')}" | param error)" invalid_target
-slogin=$(loc "$sauth"); sreq=$(echo "$slogin" | param req)
-check "the site's consent page names the site" "$(curl -s "$slogin" | grep -c '«Big Cats site»')" 1
-check "a site sign-in is refused on the API's consent page" "$(code "$B?op=login&req=$sreq")" 400
-sac=$(loc -X POST "$S?op=login" -d "req=$sreq&action=verify&code=$(issue "$(nonce "$slogin")")" | param code)
-check "a site code can't be spent on the API" "$(tok -d grant_type=authorization_code -d "code=$sac" --data-urlencode "client_id=$scid" --data-urlencode "redirect_uri=$R" -d "code_verifier=$verifier" | jq -r .error)" invalid_grant
-slogin=$(loc "$sauth"); sreq=$(echo "$slogin" | param req)
-sac=$(loc -X POST "$S?op=login" -d "req=$sreq&action=verify&code=$(issue "$(nonce "$slogin")")" | param code)
-st=$(curl -s -X POST "$S?op=token" -d grant_type=authorization_code -d "code=$sac" --data-urlencode "client_id=$scid" --data-urlencode "redirect_uri=$R" -d "code_verifier=$verifier")
-sat=$(echo "$st" | jq -r .access_token); srt=$(echo "$st" | jq -r .refresh_token)
-check "a site call reaches the site with the site's token" "$(curl -s -X POST $S -H "Authorization: Bearer $sat" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | jq -r .result.upstream)" site
-check "the site's token is refused on the API" "$(code -X POST $B -H "Authorization: Bearer $sat" -d '{}')" 401
-check "a site refresh token is refused on the API" "$(tok -d grant_type=refresh_token -d "refresh_token=$srt" --data-urlencode "client_id=$scid" | jq -r .error)" invalid_grant
-check "the site's calls are logged with its path" "$(grep '"event":"call"' "$TMP/data/gateway.log" | tail -1 | jq -r .srv)" /mcp-site
-check "the site refresh works on the site" "$(curl -s -X POST "$S?op=token" -d grant_type=refresh_token -d "refresh_token=$srt" --data-urlencode "client_id=$scid" | jq -r .token_type)" Bearer
-legacy=$(head -c 24 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')
-jq --arg k "a:$(printf %s "$legacy" | sha256sum | cut -d' ' -f1)" --arg c "$cid" '.[$k] = {client_id: $c, cid: "old00000", exp: 9999999999}' "$TMP/data/tokens.json" > "$TMP/t.json" && mv "$TMP/t.json" "$TMP/data/tokens.json"
-check "a token from before (no srv) still works on the API" "$(rpc "$legacy" '{"jsonrpc":"2.0","id":2,"method":"ping"}' | jq -r .result.upstream)" api
-check "... and not on the site" "$(code -X POST $S -H "Authorization: Bearer $legacy" -d '{}')" 401
-
 cp "$TMP/data/tokens.json" "$TMP/tokens.bak"; echo '{"broken' > "$TMP/data/tokens.json"
 check "an unreadable store is an error" "$(code -X POST $B -H "Authorization: Bearer $at" -d '{}')" 500
 check "... and is left as it was" "$(cat "$TMP/data/tokens.json")" '{"broken'
@@ -143,7 +135,7 @@ check "array client_id is a 400, not a 500" "$(code "$B?op=authorize&client_id[]
 check "a JSON scalar body is refused" "$(code -X POST "$B?op=token" -H 'Content-Type: application/json' -d '"abc"')" 400
 check "array redirect_uris elements are refused" "$(code -X POST "$B?op=register" -H 'Content-Type: application/json' -d '{"redirect_uris":[["x"]]}')" 400
 check "invalid UTF-8 in state still works" "$(loc "${auth/st1/%ff}" | grep -c 'op=login')" 1
-check "nothing secret in the log" "$(grep -cE "$at|$sat|$verifier|$sent|up-secret|site-secret|test-key" "$TMP/data/gateway.log")" 0
+check "nothing secret in the log" "$(grep -cE "$at|$verifier|$sent|up-secret|site-secret|test-key" "$TMP/data/gateway.log")" 0
 check "PHP printed no warnings" "$(grep -ciE 'warning|notice|fatal' "$TMP/g.log")" 0
 
 echo; [ $fails -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

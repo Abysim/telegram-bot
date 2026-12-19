@@ -8,18 +8,18 @@ return [
     // The Big Cats MCP server and its bearer token (MCP_API_TOKEN in the api project's .env).
     'upstream' => 'https://api.abysim.com/mcp',
     'upstream_token' => '',
-    // Shown on the consent page.
-    'title' => 'Big Cats API',
 
-    // More connectors on this gateway. Each has its own connector URL (this host's /mcp-<name>), its own OAuth
-    // (issuer = its URL) and its own tokens: a connection made for one URL is refused on another.
+    // More MCP servers behind the same connector (mcp-gateway/servers.php): their tools join the API's in tools/list.
+    // A server's own tools are named with its prefix; a tool both have (deploy, logs, artisan) is listed once with a
+    // `project` argument (api or the server's name), which the gateway routes by and removes.
     'servers' => [
         [
-            'resource' => 'https://bot.abysim.com/mcp-site',
-            // The site's Laravel /mcp and its MCP_API_TOKEN (the bigcats project's .env).
+            'name' => 'site',
+            'prefix' => 'site_',
+            'title' => 'the public site',
+            // The site's Laravel /mcp (exactly its APP_URL + /mcp) and its MCP_API_TOKEN (the bigcats project's .env).
             'upstream' => 'https://SITE-DOMAIN/mcp',
             'upstream_token' => '',
-            'title' => 'Big Cats site',
         ],
     ],
 
