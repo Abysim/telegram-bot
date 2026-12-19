@@ -1,11 +1,13 @@
 <?php
 
 /**
- * MCP gateway for Claude's custom connector (https://bot.abysim.com/mcp).
+ * MCP gateway for Claude's custom connectors (https://bot.abysim.com/mcp and /mcp-<name>).
  *
- * The Big Cats MCP server runs on api.abysim.com, whose host firewall drops claude.ai's OAuth requests. This script
- * does the OAuth part for claude.ai (discovery, dynamic client registration, PKCE S256, refresh tokens) and forwards
- * each authenticated JSON-RPC call to the API with its fixed bearer token, which never leaves this server. Only the
+ * The Big Cats MCP servers (the API on api.abysim.com, the site) run on a host whose firewall drops claude.ai's OAuth
+ * requests. This script does the OAuth part for claude.ai (discovery, dynamic client registration, PKCE S256, refresh
+ * tokens) and forwards each authenticated JSON-RPC call to the server behind the connector's URL with that server's
+ * fixed bearer token, which never leaves this server. Each connector URL is its own OAuth issuer, and its client ids,
+ * sign-ins, codes and tokens work only there. Only the
  * owner can approve a connection: the consent page links to the bot, which gives a one-time code to the owner only.
  *
  * Client ids and pending sign-ins are signed strings, not stored, so requests from strangers write nothing here.
@@ -34,12 +36,19 @@ set_exception_handler(function (\Throwable $e): void {
 });
 
 $config = config();
-$resource = $config['resource'];
-$origin = preg_replace('#^(https?://[^/]+).*$#', '$1', $resource);
-$resourcePath = (string) parse_url($resource, PHP_URL_PATH);
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $path = (string) parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
 $op = str($_GET, 'op');
+// The connector this request is for: its URL path, or the path after a discovery document's name. A discovery
+// request without a path is for the first connector.
+$mainPath = array_key_first($config['servers']);
+$resourcePath = preg_match('#^/\.well-known/[a-z-]+(/.*)?$#D', $path, $wk) ? ($wk[1] ?? $mainPath) : $path;
+$server = $config['servers'][$resourcePath] ?? null;
+if ($server === null) {
+    json(404, ['error' => 'not_found']);
+}
+$resource = $server['resource'];
+$origin = origin($resource);
 
 /** The value as a string, or '' when it's missing or not a string (an array from ?x[]=). */
 function str(array $from, string $key): string
@@ -134,7 +143,7 @@ if ($op === 'register') {
     }
     $name = mb_substr(str($in, 'client_name') ?: 'MCP client', 0, 60);
     json(201, [
-        'client_id' => sign('c', ['n' => $name, 'u' => $index]),
+        'client_id' => sign('c', ['n' => $name, 'u' => $index, 's' => $resourcePath]),
         'client_id_issued_at' => time(),
         'client_name' => $name,
         'redirect_uris' => array_map(fn($i) => $config['redirect_uris'][$i], $index),
@@ -151,7 +160,7 @@ if ($op === 'authorize') {
     $client = unsign('c', $clientId);
     $uris = array_map(fn($i) => $config['redirect_uris'][$i] ?? null, is_array($client['u'] ?? null) ? $client['u'] : []);
     $redirect = str($p, 'redirect_uri');
-    if (!$client || !in_array($redirect, $uris, true)) {
+    if (!$client || ($client['s'] ?? $mainPath) !== $resourcePath || !in_array($redirect, $uris, true)) {
         page(400, 'Помилка', '<p>Невідомий клієнт або адреса повернення.</p>');
     }
     $state = isset($p['state']) ? str($p, 'state') : null;
@@ -167,7 +176,7 @@ if ($op === 'authorize') {
         $back('invalid_target');
     }
     $req = sign('l', [
-        'c' => $clientId, 'n' => $client['n'], 'r' => $redirect, 's' => $state, 'ch' => $challenge,
+        'c' => $clientId, 'n' => $client['n'], 'r' => $redirect, 's' => $state, 'ch' => $challenge, 'p' => $resourcePath,
         'ip' => $_SERVER['REMOTE_ADDR'] ?? '', 'at' => time(), 'x' => bin2hex(random_bytes(16)),
     ]);
     redirect($resource, ['op' => 'login', 'req' => $req]);
@@ -177,7 +186,7 @@ if ($op === 'authorize') {
 if ($op === 'login') {
     $req = str($_GET, 'req') ?: str($_POST, 'req');
     $login = unsign('l', $req);
-    if (!$login || $login['at'] < time() - LOGIN_TTL) {
+    if (!$login || $login['at'] < time() - LOGIN_TTL || ($login['p'] ?? $mainPath) !== $resourcePath) {
         page(400, 'Посилання застаріло', '<p>Почніть підключення в Claude ще раз.</p>');
     }
     $nonce = $login['x'];
@@ -219,13 +228,13 @@ if ($op === 'login') {
         if ($result === 'ok') {
             $authCode = token();
             $cid = bin2hex(random_bytes(4));
-            store('codes', function (array &$c) use ($authCode, $login, $cid) {
+            store('codes', function (array &$c) use ($authCode, $login, $cid, $resourcePath) {
                 $c[hash('sha256', $authCode)] = [
                     'client_id' => $login['c'], 'redirect_uri' => $login['r'], 'challenge' => $login['ch'],
-                    'cid' => $cid, 'exp' => time() + CODE_TTL,
+                    'cid' => $cid, 'srv' => $resourcePath, 'exp' => time() + CODE_TTL,
                 ];
             });
-            logLine('login_ok', ['cid' => $cid, 'client_name' => $login['n'], 'request_ip' => $login['ip']]);
+            logLine('login_ok', ['srv' => $resourcePath, 'cid' => $cid, 'client_name' => $login['n'], 'request_ip' => $login['ip']]);
             redirect($login['r'], array_filter(['code' => $authCode, 'state' => $login['s']], 'is_string'));
         }
         if ($result === 'closed') {
@@ -243,7 +252,8 @@ if ($op === 'login') {
     $self = htmlspecialchars("$resource?op=login");
     $hidden = '<input type="hidden" name="req" value="' . htmlspecialchars($req) . '">';
     page(200, 'Підключення Claude', $message
-        . '<p><b>' . htmlspecialchars($login['n']) . '</b> просить доступ до інструментів Big Cats. Запит з адреси '
+        . '<p><b>' . htmlspecialchars($login['n']) . '</b> просить доступ до інструментів «' . htmlspecialchars($server['title'])
+        . '» (' . htmlspecialchars($resource) . '). Запит з адреси '
         . htmlspecialchars($login['ip']) . ' о ' . gmdate('H:i', $login['at']) . ' UTC.</p>'
         . '<p>Продовжуйте, лише якщо ви щойно самі натиснули Connect у Claude.</p>'
         . "<p>1. <a class=\"b\" href=\"$bot\" target=\"_blank\" rel=\"noopener\">Відкрийте бота</a> і натисніть Start: він надішле код.</p>"
@@ -268,7 +278,8 @@ if ($op === 'token') {
             return $row;
         });
         if (
-            !$code || $code['client_id'] !== $clientId || $code['redirect_uri'] !== str($in, 'redirect_uri')
+            !$code || $code['client_id'] !== $clientId || ($code['srv'] ?? $mainPath) !== $resourcePath
+            || $code['redirect_uri'] !== str($in, 'redirect_uri')
             || !preg_match('/^[A-Za-z0-9._~-]{43,128}$/', str($in, 'code_verifier'))
             || !hash_equals($code['challenge'], pkce(str($in, 'code_verifier')))
         ) {
@@ -284,7 +295,7 @@ if ($op === 'token') {
             $t[$key]['exp'] = min($t[$key]['exp'], time() + REFRESH_GRACE);
             return $t[$key];
         });
-        if (!$old || $old['client_id'] !== $clientId) {
+        if (!$old || $old['client_id'] !== $clientId || ($old['srv'] ?? $mainPath) !== $resourcePath) {
             json(400, ['error' => 'invalid_grant']);
         }
         $cid = $old['cid'];
@@ -293,11 +304,12 @@ if ($op === 'token') {
     }
     $access = token();
     $refresh = token();
-    store('tokens', function (array &$t) use ($access, $refresh, $clientId, $cid) {
-        $t['a:' . hash('sha256', $access)] = ['client_id' => $clientId, 'cid' => $cid, 'exp' => time() + ACCESS_TTL];
-        $t['r:' . hash('sha256', $refresh)] = ['client_id' => $clientId, 'cid' => $cid, 'exp' => time() + REFRESH_TTL];
+    store('tokens', function (array &$t) use ($access, $refresh, $clientId, $cid, $resourcePath) {
+        $row = ['client_id' => $clientId, 'cid' => $cid, 'srv' => $resourcePath];
+        $t['a:' . hash('sha256', $access)] = $row + ['exp' => time() + ACCESS_TTL];
+        $t['r:' . hash('sha256', $refresh)] = $row + ['exp' => time() + REFRESH_TTL];
     });
-    logLine('token', ['grant' => $grant, 'cid' => $cid]);
+    logLine('token', ['srv' => $resourcePath, 'grant' => $grant, 'cid' => $cid]);
     json(200, ['access_token' => $access, 'token_type' => 'Bearer', 'expires_in' => ACCESS_TTL, 'refresh_token' => $refresh]);
 }
 
@@ -305,10 +317,14 @@ if ($op !== '' || $path !== $resourcePath) {
     json(404, ['error' => 'not_found']);
 }
 
-/* MCP endpoint: check the access token, then forward the call to the API */
+/* MCP endpoint: check the access token, then forward the call to this connector's server */
 $auth = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
 $bearer = preg_match('/^Bearer\s+(\S+)$/i', $auth, $m) ? $m[1] : null;
 $session = $bearer === null ? null : store('tokens', fn(array &$t) => $t['a:' . hash('sha256', $bearer)] ?? null);
+// Tokens from before there were several connectors carry no srv: they are the first connector's.
+if ($session && ($session['srv'] ?? $mainPath) !== $resourcePath) {
+    $session = null;
+}
 if (!$session) {
     $challenge = 'Bearer resource_metadata="' . $origin . '/.well-known/oauth-protected-resource' . $resourcePath . '"';
     json(401, ['error' => $bearer === null ? 'unauthorized' : 'invalid_token'], [
@@ -325,7 +341,7 @@ $body = (string) file_get_contents('php://input', false, null, 0, MAX_BODY + 1);
 if (strlen($body) > MAX_BODY) {
     json(413, ['jsonrpc' => '2.0', 'id' => null, 'error' => ['code' => -32600, 'message' => 'Request too large']]);
 }
-$headers = ['Authorization: Bearer ' . $config['upstream_token'], 'Expect:'];
+$headers = ['Authorization: Bearer ' . $server['upstream_token'], 'Expect:'];
 foreach (
     ['CONTENT_TYPE' => 'Content-Type', 'HTTP_ACCEPT' => 'Accept', 'HTTP_MCP_PROTOCOL_VERSION' => 'MCP-Protocol-Version',
     'HTTP_MCP_SESSION_ID' => 'Mcp-Session-Id', 'HTTP_LAST_EVENT_ID' => 'Last-Event-ID'] as $key => $name
@@ -337,7 +353,7 @@ foreach (
 $replyHeaders = [];
 set_time_limit(UPSTREAM_TIMEOUT + 20);
 $started = microtime(true);
-$ch = curl_init($config['upstream']);
+$ch = curl_init($server['upstream']);
 curl_setopt_array($ch, [
     CURLOPT_POST => true,
     CURLOPT_POSTFIELDS => $body,
@@ -363,17 +379,17 @@ $rpc = json_decode($body, true);
 $calls = is_array($rpc) ? (array_is_list($rpc) ? $rpc : [$rpc]) : [];
 $names = array_map(fn($c) => is_array($c) ? trim(str($c, 'method') . ' ' . (is_array($c['params'] ?? null) ? str($c['params'], 'name') : '')) : '?', array_slice($calls, 0, 10));
 logLine('call', [
-    'cid' => $session['cid'], 'rpc' => mb_substr(implode(', ', $names), 0, 300), 'status' => $status,
+    'srv' => $resourcePath, 'cid' => $session['cid'], 'rpc' => mb_substr(implode(', ', $names), 0, 300), 'status' => $status,
     'ms' => (int) ((microtime(true) - $started) * 1000),
 ]);
 
 $rpcId = is_array($rpc) && array_key_exists('id', $rpc) ? $rpc['id'] : null;
 if ($reply === false || $status === 0) {
     logLine('upstream_error', ['error' => $error]);
-    json(502, ['jsonrpc' => '2.0', 'id' => $rpcId, 'error' => ['code' => -32603, 'message' => 'Big Cats API unreachable']]);
+    json(502, ['jsonrpc' => '2.0', 'id' => $rpcId, 'error' => ['code' => -32603, 'message' => $server['title'] . ' unreachable']]);
 }
 if ($status === 401 || $status === 403) {
-    json(502, ['jsonrpc' => '2.0', 'id' => $rpcId, 'error' => ['code' => -32603, 'message' => 'Big Cats API refused the gateway token']]);
+    json(502, ['jsonrpc' => '2.0', 'id' => $rpcId, 'error' => ['code' => -32603, 'message' => $server['title'] . ' refused the gateway token']]);
 }
 http_response_code($status);
 header('Cache-Control: no-store');

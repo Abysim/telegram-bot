@@ -31,11 +31,48 @@ function config(): array
                 throw new \RuntimeException("mcp_config.php: $key is not set");
             }
         }
+        $config['servers'] = servers($config);
         if (!is_dir($config['data_dir'])) {
             mkdir($config['data_dir'], 0700, true);
         }
     }
     return $config;
+}
+
+/**
+ * The connectors this gateway serves, keyed by their URL path: the top-level resource first, then 'servers'.
+ * Each path is /mcp or /mcp-<name>, as the .htaccess routes them, all on the same host.
+ *
+ * @return array<string, array{resource: string, upstream: string, upstream_token: string, title: string}>
+ */
+function servers(array $config): array
+{
+    $list = [['resource' => $config['resource'], 'upstream' => $config['upstream'],
+        'upstream_token' => $config['upstream_token'], 'title' => $config['title'] ?? 'Big Cats']];
+    foreach ($config['servers'] ?? [] as $i => $server) {
+        foreach (['resource', 'upstream', 'upstream_token'] as $key) {
+            if (empty($server[$key]) || !is_string($server[$key])) {
+                throw new \RuntimeException("mcp_config.php: servers[$i].$key is not set");
+            }
+        }
+        $list[] = $server + ['title' => 'Big Cats'];
+    }
+    $origin = origin($config['resource']);
+    $servers = [];
+    foreach ($list as $server) {
+        $path = (string) parse_url($server['resource'], PHP_URL_PATH);
+        // Not /mcp-gateway: that is the script's folder, and Apache would answer it with a redirect.
+        if (!preg_match('#^/mcp(-[a-z0-9]+)?$#D', $path) || $path === '/mcp-gateway' || origin($server['resource']) !== $origin || isset($servers[$path])) {
+            throw new \RuntimeException("mcp_config.php: {$server['resource']} must be a distinct $origin/mcp or $origin/mcp-<name>");
+        }
+        $servers[$path] = $server;
+    }
+    return $servers;
+}
+
+function origin(string $url): string
+{
+    return (string) preg_replace('#^(https?://[^/]+).*$#', '$1', $url);
 }
 
 /**

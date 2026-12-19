@@ -1,5 +1,5 @@
-# MCP gateway for Claude's connector: /mcp and its OAuth discovery documents (mcp-gateway/index.php).
+# MCP gateway for Claude's connectors: /mcp, /mcp-<name> and their OAuth discovery documents (mcp-gateway/index.php).
 RewriteEngine On
-RewriteRule ^mcp$ mcp-gateway/index.php [END]
-RewriteRule ^\.well-known/(oauth-protected-resource|oauth-authorization-server|openid-configuration)(/mcp)?$ mcp-gateway/index.php [END]
+RewriteRule ^mcp(-[a-z0-9]+)?$ mcp-gateway/index.php [END]
+RewriteRule ^\.well-known/(oauth-protected-resource|oauth-authorization-server|openid-configuration)(/mcp(-[a-z0-9]+)?)?$ mcp-gateway/index.php [END]
 RewriteRule ^(mcp-gateway|tests)/ - [F]
